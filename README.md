@@ -24,6 +24,7 @@ python master_runner.py embed-service # 文本 embedding 服务
 python master_runner.py all           # clip + text 同进程运行
 python master_runner.py text-search "a cat on the beach" --limit 10
 python master_runner.py people-album
+python master_runner.py llava
 ```
 
 说明：`clip_runner.py`/`text_runner.py`/`text_search.py`/`people_album.py`/`embed_service.py` 仅保留业务逻辑与数据结构，入口统一由 `master_runner.py` 管理。
@@ -98,6 +99,20 @@ TEXT_FUSION_OCR_WEIGHT=0.2
 # 上传路径前缀（相对路径时用于拼接）
 PROJECT_ROOT=/home/xxx/mindsight-gallery-server
 # 或 UPLOAD_BASE_DIR=/home/xxx/mindsight-gallery-server
+
+# LLaVA（图片对话）
+LLAVA_QUEUE_NAME=llava_tasks
+LLAVA_MODEL_NAME=liuhaotian/llava-v1.5-7b
+LLAVA_CONV_MODE=vicuna_v1
+LLAVA_LOAD_4BIT=1
+LLAVA_MEMVR_START_LAYER=5
+LLAVA_MEMVR_END_LAYER=16
+LLAVA_MEMVR_ENTROPY_THRESHOLD=0.75
+LLAVA_MEMVR_RETRACING_RATIO=0.1
+LLAVA_TEMPERATURE=0
+LLAVA_TOP_P=0.9
+LLAVA_NUM_BEAMS=1
+LLAVA_MAX_NEW_TOKENS=512
 ```
 
 ## 文搜图（文本->图像）
@@ -141,6 +156,17 @@ MAX_PHOTOS=0
 
 ```bash
 python master_runner.py people-album
+```
+
+## 图片对话（LLaVA）
+
+`llava` runner 从 Redis `llava_tasks` 队列消费任务，生成图片对话回复并回调服务端。
+需要提前安装 LLaVA 依赖（参考 `ml/llava_test`）。
+
+运行示例：
+
+```bash
+python master_runner.py llava
 ```
 
 ## 任务格式（photo_tasks）

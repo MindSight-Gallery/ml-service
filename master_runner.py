@@ -54,6 +54,11 @@ def run_people_album() -> None:
 
     PeopleAlbum().run()
 
+def run_llava() -> None:
+    from llava_runner import LlavaRunner
+
+    LlavaRunner().run_forever()
+
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="ML master runner")
@@ -72,6 +77,7 @@ def main() -> None:
     search.add_argument("--limit", type=int, default=20, help="Result size")
 
     sub.add_parser("people-album", help="Auto-create people albums from face clusters")
+    sub.add_parser("llava", help="Consume llava_tasks for image chat")
 
     args = parser.parse_args()
     if args.command == "clip":
@@ -86,6 +92,8 @@ def main() -> None:
         run_text_search(args.query, args.limit)
     elif args.command == "people-album":
         run_people_album()
+    elif args.command == "llava":
+        run_llava()
 
 
 if __name__ == "__main__":
