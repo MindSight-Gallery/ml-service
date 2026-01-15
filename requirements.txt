@@ -1,5 +1,5 @@
 torch>=2.1
-transformers>=4.37
+transformers>=4.40
 Pillow>=10.2
 redis>=5.0
 requests>=2.31
@@ -10,3 +10,4 @@ numpy>=1.26
 fastapi>=0.115
 uvicorn>=0.30
 timm>=0.9
+easyocr>=1.7

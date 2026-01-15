@@ -1,200 +1,161 @@
-# CLIP Runner
+# ML Runners
 
-这是一个独立的 CLIP 推理脚本，用来消费服务端推入 Redis 的图片处理任务，生成 embedding 并通过内部接口写回数据库。
+本目录负责与服务端的 ML 处理流程对接：图片上传后进入 Redis 队列，runner 生成向量/结果并回写内部接口；文本检索可走同步 embedding 服务或异步队列。
 
-## 准备环境
-
-1) 安装依赖
+## 环境准备
 
 ```bash
 cd ml
 python -m venv .venv
-source .venv/bin/activate  # Windows 使用 .venv\\Scripts\\activate
+source .venv/bin/activate  # Windows 使用 .venv\Scripts\activate
 pip install -r requirements.txt
 ```
 
-> 首次运行会从 HuggingFace 下载 `openai/clip-vit-large-patch14`，如需离线可预先下载到本地 cache（设置 `HF_HOME`）。
+首次运行会从 HuggingFace 下载模型（如 `OFA-Sys/chinese-clip-vit-large-patch14`），离线可预先设置 `HF_HOME` 并缓存模型。
+Caption 依赖 BLIP 模型接口，要求 `transformers>=4.40`（已在 `requirements.txt` 中声明）。
 
-2) 配置环境变量（可在 `.env` 中设置）：
-
-```
-REDIS_URL=redis://127.0.0.1:6379/0
-REDIS_QUEUE_NAME=photo_tasks
-REDIS_DLQ_NAME=photo_tasks_dlq
-API_BASE_URL=http://127.0.0.1:5800
-PROCESSING_INTERNAL_TOKEN=与服务端一致的 token
-PROCESSING_EMBEDDING_DIM=768
-# 多模型：label=hf_repo 逗号分隔；留空则使用 PROCESSING_DEFAULT_MODEL + CLIP_MODEL_NAME
-# 例：CLIP_MODELS=clip14=openai/clip-vit-large-patch14,laion=laion/CLIP-ViT-H-14-laion2B-s32B-b79K
-CLIP_MODELS=clip14=openai/clip-vit-large-patch14
-PROCESSING_DEFAULT_MODEL=clip-ViT-L-14
-# 文本侧：后端会调用 embed_service，无需前端生成
-PROCESSING_TEXT_EMBED_URL=http://127.0.0.1:8001/embed_text
-# Caption 生成：默认开启；如需关闭 CAPTION_ENABLED=0
-CAPTION_ENABLED=1
-CAPTION_MODEL_NAME=Salesforce/blip-image-captioning-base
-CAPTION_MAX_LENGTH=64
-# 人脸相关
-FACE_MODEL_NAME=buffalo_l
-PROCESSING_FACE_EMBEDDING_DIM=512
-PROCESSING_DEFAULT_FACE_MODEL=arcface-buffalo_l
-# 选填：为解决相对路径，runner 会尝试用仓库根目录；如路径仍找不到，可显式指定
-PROJECT_ROOT=/home/xxx/mindsight-gallery-server
-# 或者只给上传目录前缀
-UPLOAD_BASE_DIR=/home/xxx/mindsight-gallery-server
-```
-
-## 运行
+## 统一入口（Master Runner）
 
 ```bash
 cd ml
-python clip_runner.py
+python master_runner.py clip          # 图片任务队列
+python master_runner.py text          # 文本 embedding 异步队列
+python master_runner.py embed-service # 文本 embedding 服务
+python master_runner.py all           # clip + text 同进程运行
+python master_runner.py text-search "a cat on the beach" --limit 10
+python master_runner.py people-album
 ```
 
-脚本会阻塞等待队列任务（服务端使用 `lpush` 入队）。当任务包含 `"clip"` 时，将读取 `path` 指向的图片，计算归一化后的 embedding，并调用：
+说明：`clip_runner.py`/`text_runner.py`/`text_search.py`/`people_album.py`/`embed_service.py` 仅保留业务逻辑与数据结构，入口统一由 `master_runner.py` 管理。
+
+## 服务端实际流程对齐
+
+- 图片上传后，服务端会写入 Redis `photo_tasks`（`config.redis.queue_name`）：
+  - `tasks` 通常包含 `thumbnail/clip/face/ocr`
+  - runner 只处理 `clip/face/ocr`，缩略图由服务端自行生成
+- Runner 回写接口：
+  - `POST /api/internal/photos/{photo_id}/ml_result`：保存 `image/caption` embedding + `ml_result`
+  - `POST /api/internal/photos/{photo_id}/faces`：保存人脸 embedding 列表
+- 文本搜图 `/api/search/text`：
+  - 如果请求内带 `embedding`，直接同步搜索
+  - 若配置了 `PROCESSING_TEXT_EMBED_URL`，服务端会调用文本 embedding 服务
+  - 否则会写入 `text_tasks`（`config.processing.text_embed_queue`）并由 `text_runner` 回调
+- 异步回调：`POST /api/internal/text_queries/{id}` 写入 embedding 并触发检索
+
+## 关键环境变量
+
+与服务端配置保持一致（建议放 `.env`）：
 
 ```
-POST {API_BASE_URL}/api/internal/photos/{photo_id}/ml_result
-Header: x-internal-token: {PROCESSING_INTERNAL_TOKEN}
+# 通用
+API_BASE_URL=http://127.0.0.1:5800
+PROCESSING_INTERNAL_TOKEN=与服务端一致的 token
+
+# 图片队列
+REDIS_URL=redis://127.0.0.1:6379/0
+REDIS_QUEUE_NAME=photo_tasks
+REDIS_DLQ_NAME=photo_tasks_dlq
+
+# 文本队列
+TEXT_EMBED_QUEUE_NAME=text_tasks
+TEXT_EMBED_DLQ_NAME=text_tasks_dlq
+
+# 文本搜索与相册
+ACCESS_TOKEN=你的 JWT
+
+# 模型/维度（必须匹配服务端）
+CLIP_MODEL_NAME=OFA-Sys/chinese-clip-vit-large-patch14
+PROCESSING_EMBEDDING_DIM=768
+PROCESSING_DEFAULT_MODEL=chinese-clip-vit-large-patch14
+PROCESSING_FACE_EMBEDDING_DIM=512
+PROCESSING_DEFAULT_FACE_MODEL=arcface-buffalo_l
+
+# 可选：多 CLIP 模型
+CLIP_MODELS=zhclip=OFA-Sys/chinese-clip-vit-large-patch14
+
+# 文本 embedding 服务（供服务端调用）
+PROCESSING_TEXT_EMBED_URL=http://127.0.0.1:8001/embed_text
+
+# Caption（默认关闭）
+CAPTION_ENABLED=0
+CAPTION_MODEL_NAME=Salesforce/blip-image-captioning-base
+CAPTION_MAX_LENGTH=64
+
+# OCR（可关闭）
+OCR_ENABLED=1
+OCR_LANGS=ch_sim,en
+OCR_MIN_CONF=0.3
+OCR_MAX_CHARS=2000
+
+# 人脸模型
+FACE_MODEL_NAME=buffalo_l
+
+# 文本融合检索权重（服务端读取）
+TEXT_FUSION_IMAGE_WEIGHT=1.0
+TEXT_FUSION_CAPTION_WEIGHT=0.0
+TEXT_FUSION_OCR_WEIGHT=0.2
+
+# 上传路径前缀（相对路径时用于拼接）
+PROJECT_ROOT=/home/xxx/mindsight-gallery-server
+# 或 UPLOAD_BASE_DIR=/home/xxx/mindsight-gallery-server
 ```
 
-回写字段包含：`model`、`modality=image`、`embedding`、`ml_result`（记录 runner 来源）以及 `processing_status=done`。
+## 文搜图（文本->图像）
 
-当任务包含 `"face"` 或 `"faces"` 时，runner 会调用：
+`text-search` 会在本地生成文本 embedding，并调用 `/api/search/vector` 返回相似图片。  
+若希望服务端自动编码文本，可直接调用 `/api/search/text` 并让服务端走 `PROCESSING_TEXT_EMBED_URL` 或 `text_tasks`。
+
+需要环境变量：
 
 ```
-POST {API_BASE_URL}/api/internal/photos/{photo_id}/faces
-Header: x-internal-token: {PROCESSING_INTERNAL_TOKEN}
-Body: {"faces": [{"embedding": [...], "model": "arcface-buffalo_l", "bbox": {...}}] }
+API_BASE_URL=http://127.0.0.1:5800
+ACCESS_TOKEN=你的 JWT
+CLIP_MODEL_NAME=OFA-Sys/chinese-clip-vit-large-patch14
+PROCESSING_EMBEDDING_DIM=768
+PROCESSING_DEFAULT_MODEL=chinese-clip-vit-large-patch14
 ```
 
-人脸特征使用 insightface `FACE_MODEL_NAME` 生成（默认 `buffalo_l`），embedding 长度默认为 512，写回时 model 字段为 `PROCESSING_DEFAULT_FACE_MODEL`。
+运行示例：
 
-## 任务格式
+```bash
+python master_runner.py text-search "a cat on the beach" --limit 10
+```
 
-Redis 队列元素是 JSON 字符串，对应结构：
+## 自动生成人物相册
+
+`people-album` 会读取已上传图片，做人脸聚类并创建相册。
+
+需要环境变量：
+
+```
+API_BASE_URL=http://127.0.0.1:5800
+ACCESS_TOKEN=你的 JWT
+PROJECT_ROOT=/home/xxx/mindsight-gallery-server
+FACE_MODEL_NAME=buffalo_l
+FACE_DISTANCE_THRESHOLD=0.42
+MIN_FACES_PER_PERSON=2
+MAX_PHOTOS=0
+```
+
+运行示例：
+
+```bash
+python master_runner.py people-album
+```
+
+## 任务格式（photo_tasks）
 
 ```json
 {
   "photo_id": 1,
   "user_id": 1,
   "path": "./uploads/original/xxx.jpg",
-  "tasks": ["thumbnail", "clip", "face"]
+  "tasks": ["thumbnail", "clip", "face", "ocr"]
 }
 ```
 
-脚本处理包含 `"clip"` 或 `"face"` 的任务，失败会写入 `REDIS_DLQ_NAME` 方便排查。
+## 说明
 
-## 额外说明
-
-- 会自动选择 `cuda` 或 `cpu`，如需强制 CPU 可设置 `CUDA_VISIBLE_DEVICES=`。
-- 如果服务端配置的 embedding 维度不是 768，请同时调整 `.env` 的 `PROCESSING_EMBEDDING_DIM` 与服务端环境变量保持一致。
-- 任务里的图片路径如果是相对路径，默认会用仓库根目录（`ml` 的上一级）去拼；若 runner 不在仓库根运行，可通过 `PROJECT_ROOT` 或 `UPLOAD_BASE_DIR` 显式指定前缀。
-
----
-
-## 文搜图（文本→图像检索）
-
-脚本：`ml/text_search.py`
-
-用途：输入一句文本，生成 CLIP 文本 embedding，然后调用服务端 `/api/search/vector` 返回最相似的照片。
-如果希望完全由后端处理，可直接调用新增接口 `/api/search/text`，但仍需在调用前生成文本 embedding 并随请求提交（服务端不做文本编码）。
-
-环境变量：
-
-```
-API_BASE_URL=http://127.0.0.1:5800
-ACCESS_TOKEN=你的 JWT（登录获取）
-CLIP_MODEL_NAME=openai/clip-vit-large-patch14
-PROCESSING_EMBEDDING_DIM=768
-PROCESSING_DEFAULT_MODEL=clip-ViT-L-14
-# 服务器侧文本编码入口（推荐配合 /api/search/text 使用）
-PROCESSING_TEXT_EMBED_URL=http://127.0.0.1:8001/embed_text
-# 文搜图融合权重（后端读取环境变量）
-TEXT_FUSION_IMAGE_WEIGHT=1.0
-TEXT_FUSION_CAPTION_WEIGHT=0.7
-PROCESSING_TEXT_EMBED_URL=http://127.0.0.1:8001/embed_text  # 若使用后端自动编码，需指向 embed_service
-```
-
-运行示例：
-
-```bash
-cd ml
-python text_search.py "a cat on the beach" --limit 10
-```
-
-> 依赖已有的向量入库：确保你的图片已被 clip_runner 写入 embedding。
-> 如果希望后端自动编码文本，可启动 `ml/embed_service.py`（见下）。
-
----
-
-## 自动生成人物相册
-
-脚本：`ml/people_album.py`
-
-用途：本地读取已上传图片，使用 insightface 检测/提取人脸，按余弦距离聚类；对每个聚类调用 `/api/albums` 创建相册并把对应照片加入相册。
-
-额外依赖：`insightface`, `opencv-python`, `numpy`（已写入 `requirements.txt`，首次需联网下载模型）。
-
-环境变量：
-
-```
-API_BASE_URL=http://127.0.0.1:5800
-ACCESS_TOKEN=你的 JWT（必填）
-PROJECT_ROOT=/home/xxx/mindsight-gallery-server  # 用于拼接 /uploads/original/xxx 路径
-# 或者 UPLOAD_BASE_DIR=/home/xxx/mindsight-gallery-server
-FACE_DISTANCE_THRESHOLD=0.42   # 越小越严格
-MIN_FACES_PER_PERSON=2         # 小于阈值的不建相册
-MAX_PHOTOS=0                   # 可选，限制处理多少张最新照片
-```
-
-运行：
-
-```bash
-cd ml
-python people_album.py
-```
-
-说明：
-- 若路径无法命中本地文件，会在日志提示推断路径；请确认 `PROJECT_ROOT`/`UPLOAD_BASE_DIR` 是否正确。
-- 聚类采用简单的中心向量+余弦距离规则，想要更严格或更宽松可调整 `FACE_DISTANCE_THRESHOLD`；`MIN_FACES_PER_PERSON` 防止噪声生成过多相册。
-- 创建相册时会直接把聚类中涉及的照片 ID 一并提交，封面由后端按最新时间自动选取。
-
----
-
-## 文本 embedding 服务（可选，供后端调用）
-
-脚本：`ml/embed_service.py`（FastAPI）
-
-用途：暴露 `/embed_text` 接口用于生成文本向量，后端可通过环境变量 `PROCESSING_TEXT_EMBED_URL` 调用，实现“文搜图”无需前端生成 embedding。
-
-运行：
-
-```bash
-cd ml
-uvicorn embed_service:app --host 0.0.0.0 --port 8001
-# 或 python embed_service.py
-```
-
-接口示例：
-
-```bash
-curl -X POST http://127.0.0.1:8001/embed_text -H "Content-Type: application/json" \
-  -d '{"text": "a cat on the beach"}'
-```
-
-返回 `{"embedding": [...]}`，长度通常为 768（默认 CLIP 文本模型）。
-
-## 文本队列 Runner（异步模式）
-
-脚本：`ml/text_runner.py`
-
-用途：消费 Redis `text_tasks`（可通过 `TEXT_EMBED_QUEUE_NAME` 配置），为 `POST /api/search/text` 异步模式生成文本 embedding，并回调 `/api/internal/text_queries/{id}`。
-
-环境变量：`REDIS_URL`、`TEXT_EMBED_QUEUE_NAME`（默认 text_tasks）、`TEXT_EMBED_DLQ_NAME`（默认 text_tasks_dlq）、`API_BASE_URL`、`PROCESSING_INTERNAL_TOKEN`、`CLIP_MODEL_NAME`、`PROCESSING_EMBEDDING_DIM`。
-
-运行：
-```bash
-cd ml
-python text_runner.py
-```
+- embedding 写入时会校验维度；需与 `PROCESSING_EMBEDDING_DIM` / `PROCESSING_FACE_EMBEDDING_DIM` 一致。
+- 任务里的图片路径若为相对路径，runner 会用仓库根目录（`ml` 上一级）拼接；可通过 `PROJECT_ROOT` 或 `UPLOAD_BASE_DIR` 覆盖。
+- OCR 结果会写入 `ml_result.ocr`，Caption 会以 `modality=caption` 写入 embedding，供服务端融合检索使用。

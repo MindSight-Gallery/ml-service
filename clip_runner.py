@@ -11,9 +11,13 @@
 - REDIS_DLQ_NAME: 失败时的死信队列名，默认 photo_tasks_dlq
 - API_BASE_URL: 服务地址，默认 http://127.0.0.1:5800
 - PROCESSING_INTERNAL_TOKEN: 与服务端配置一致的内部 token
-- CLIP_MODEL_NAME: HuggingFace 模型名，默认 openai/clip-vit-large-patch14
+- CLIP_MODEL_NAME: HuggingFace 模型名，默认 OFA-Sys/chinese-clip-vit-large-patch14
 - PROCESSING_EMBEDDING_DIM: 预期 embedding 维度，默认 768
-- PROCESSING_DEFAULT_MODEL: 写回数据库时记录的 model 名称，默认 config 中的 clip-ViT-L-14
+- PROCESSING_DEFAULT_MODEL: 写回数据库时记录的 model 名称，默认 config 中的 chinese-clip-vit-large-patch14
+- OCR_ENABLED: 是否启用 OCR，默认 1
+- OCR_LANGS: OCR 语言列表，逗号分隔，默认 ch_sim,en
+- OCR_MIN_CONF: 置信度阈值，默认 0.3
+- OCR_MAX_CHARS: 写回最大字符数，默认 2000
 """
 
 import json
@@ -26,21 +30,30 @@ from typing import Optional
 from pathlib import Path
 
 import redis
-import requests
 import torch
 import cv2
-from insightface.app import FaceAnalysis
+import numpy as np
 from PIL import Image
-from transformers import CLIPModel, CLIPProcessor, BlipForConditionalGeneration, BlipProcessor
+
+from core import (
+    ClipEmbedder,
+    FaceEmbedder,
+    get_device,
+    get_env_bool,
+    get_env_list,
+    post_json,
+    resolve_base_dir,
+)
 
 try:
-    from dotenv import load_dotenv
-
-    load_dotenv()
+    import easyocr
 except ModuleNotFoundError:
-    # 允许没有 python-dotenv 也能运行
-    pass
-
+    easyocr = None
+try:
+    from transformers import BlipForConditionalGeneration, BlipProcessor
+except ModuleNotFoundError:
+    BlipForConditionalGeneration = None
+    BlipProcessor = None
 
 logging.basicConfig(
     level=logging.INFO,
@@ -74,7 +87,7 @@ class ClipRunner:
         self.api_base = os.getenv("API_BASE_URL", "http://127.0.0.1:5800")
         self.internal_token = os.getenv("PROCESSING_INTERNAL_TOKEN", "change-me")
         self.embedding_dim = int(os.getenv("PROCESSING_EMBEDDING_DIM", "768"))
-        self.device = "cuda" if torch.cuda.is_available() else "cpu"
+        self.device = get_device()
         logging.info("Using device: %s", self.device)
         self.models = self._load_models()
 
@@ -84,36 +97,52 @@ class ClipRunner:
         self.default_face_model_label = os.getenv(
             "PROCESSING_DEFAULT_FACE_MODEL", "arcface-buffalo_l"
         )
-        self.caption_enabled = os.getenv("CAPTION_ENABLED", "1") != "0"
+        self.caption_enabled = get_env_bool("CAPTION_ENABLED", False)
         self.caption_model_name = os.getenv(
             "CAPTION_MODEL_NAME", "Salesforce/blip-image-captioning-base"
         )
         self.caption_max_length = int(os.getenv("CAPTION_MAX_LENGTH", "64"))
         self.caption_processor = None
         self.caption_model = None
+        self.ocr_enabled = get_env_bool("OCR_ENABLED", True)
+        self.ocr_langs = get_env_list("OCR_LANGS", ["ch_sim", "en"])
+        self.ocr_min_conf = float(os.getenv("OCR_MIN_CONF", "0.3"))
+        self.ocr_max_chars = int(os.getenv("OCR_MAX_CHARS", "2000"))
+        self.ocr_reader = None
 
         # 解决任务里的相对路径：默认取仓库根目录（ml 的上级），或使用 PROJECT_ROOT/UPLOAD_BASE_DIR 覆盖
-        self.base_dir = Path(
-            os.getenv("PROJECT_ROOT")
-            or os.getenv("UPLOAD_BASE_DIR")
-            or Path(__file__).resolve().parents[1]
-        )
+        self.base_dir = resolve_base_dir()
 
         # 预加载模型，避免每个任务重复开销
         for m in self.models:
             logging.info("Loaded CLIP model label=%s hf=%s", m["label"], m["name"])
 
         if self.caption_enabled:
-            self.caption_processor = BlipProcessor.from_pretrained(self.caption_model_name)
-            self.caption_model = BlipForConditionalGeneration.from_pretrained(
-                self.caption_model_name
-            ).to(self.device)
-            self.caption_model.eval()
-            logging.info("Loaded caption model %s", self.caption_model_name)
+            if BlipProcessor is None or BlipForConditionalGeneration is None:
+                logging.warning("BLIP not available, caption disabled")
+                self.caption_enabled = False
+            else:
+                self.caption_processor = BlipProcessor.from_pretrained(
+                    self.caption_model_name
+                )
+                self.caption_model = BlipForConditionalGeneration.from_pretrained(
+                    self.caption_model_name
+                ).to(self.device)
+                self.caption_model.eval()
+                logging.info("Loaded caption model %s", self.caption_model_name)
+
+        if self.ocr_enabled:
+            if easyocr is None:
+                logging.warning("easyocr not installed, OCR disabled")
+                self.ocr_enabled = False
+            else:
+                self.ocr_reader = easyocr.Reader(
+                    self.ocr_langs, gpu=torch.cuda.is_available()
+                )
+                logging.info("Loaded OCR reader langs=%s", ",".join(self.ocr_langs))
 
         # 人脸模型（insightface），优先 GPU
-        self.face_app = FaceAnalysis(name=self.face_model_name, providers=["CUDAExecutionProvider", "CPUExecutionProvider"])
-        self.face_app.prepare(ctx_id=0 if torch.cuda.is_available() else -1, det_size=(640, 640))
+        self.face_embedder = FaceEmbedder(self.face_model_name, device=self.device)
 
         self.redis = redis.from_url(self.redis_url)
 
@@ -164,27 +193,13 @@ class ClipRunner:
         if "face" in task.tasks or "faces" in task.tasks:
             self._run_faces(task.photo_id, img_path)
 
+        if "ocr" in task.tasks:
+            self._run_ocr(task.photo_id, img_path)
+
     def _run_clip(self, photo_id: int, img_path: Path) -> None:
         image = Image.open(img_path).convert("RGB")
         for m in self.models:
-            processor = m["processor"]
-            model = m["model"]
-            inputs = processor(images=image, return_tensors="pt")
-            inputs = {k: v.to(self.device) for k, v in inputs.items()}
-
-            with torch.no_grad():
-                feats = model.get_image_features(**inputs)
-                feats = feats / feats.norm(p=2, dim=-1, keepdim=True)
-
-            embedding = feats.squeeze(0).cpu().tolist()
-
-            if len(embedding) != self.embedding_dim:
-                logging.warning(
-                    "Embedding dim mismatch: expected %s, got %s for model %s",
-                    self.embedding_dim,
-                    len(embedding),
-                    m["label"],
-                )
+            embedding = m["embedder"].embed_image(image)
 
             payload = {
                 "model": m["label"],
@@ -200,9 +215,7 @@ class ClipRunner:
 
             url = f"{self.api_base}/api/internal/photos/{photo_id}/ml_result"
             headers = {"x-internal-token": self.internal_token}
-            resp = requests.post(url, json=payload, headers=headers, timeout=30)
-            if resp.status_code >= 300:
-                raise RuntimeError(f"Callback failed: {resp.status_code} {resp.text}")
+            post_json(url, payload, headers)
 
             logging.info(
                 "Photo %s: clip embedding updated (model=%s)", photo_id, m["label"]
@@ -213,41 +226,29 @@ class ClipRunner:
         if img is None:
             raise RuntimeError(f"Failed to read image for faces: {img_path}")
 
-        faces = self.face_app.get(img)
+        faces = self.face_embedder.extract_faces(img)
         if not faces:
             logging.info("Photo %s: no faces detected", photo_id)
+            url = f"{self.api_base}/api/internal/photos/{photo_id}/faces"
+            headers = {"x-internal-token": self.internal_token}
+            post_json(url, {"faces": []}, headers)
             return
 
         payload_faces = []
         for face in faces:
-            emb = getattr(face, "normed_embedding", None)
-            if emb is None:
-                emb = getattr(face, "embedding", None)
-            if emb is None:
-                continue
-            emb_list = emb.tolist()
+            emb_list = face["embedding"]
             if len(emb_list) != self.face_embedding_dim:
                 logging.warning(
                     "Face embedding dim mismatch: expected %s, got %s",
                     self.face_embedding_dim,
                     len(emb_list),
                 )
-            bbox = getattr(face, "bbox", None)
-            bbox_dict = None
-            if bbox is not None:
-                # bbox 格式 [x1, y1, x2, y2]
-                bbox_dict = {
-                    "x1": float(bbox[0]),
-                    "y1": float(bbox[1]),
-                    "x2": float(bbox[2]),
-                    "y2": float(bbox[3]),
-                }
 
             payload_faces.append(
                 {
                     "embedding": emb_list,
                     "model": self.default_face_model_label,
-                    "bbox": bbox_dict,
+                    "bbox": face["bbox"],
                 }
             )
 
@@ -257,11 +258,7 @@ class ClipRunner:
 
         url = f"{self.api_base}/api/internal/photos/{photo_id}/faces"
         headers = {"x-internal-token": self.internal_token}
-        resp = requests.post(
-            url, json={"faces": payload_faces}, headers=headers, timeout=30
-        )
-        if resp.status_code >= 300:
-            raise RuntimeError(f"Face callback failed: {resp.status_code} {resp.text}")
+        post_json(url, {"faces": payload_faces}, headers)
 
         logging.info(
             "Photo %s: %s faces uploaded (model=%s)",
@@ -286,14 +283,7 @@ class ClipRunner:
             return
 
         # 复用首个 CLIP 模型编码 caption
-        text_proc = self.models[0]["processor"]
-        text_model = self.models[0]["model"]
-        text_inputs = text_proc(text=[caption], return_tensors="pt", padding=True)
-        text_inputs = {k: v.to(self.device) for k, v in text_inputs.items()}
-        with torch.no_grad():
-            feats = text_model.get_text_features(**text_inputs)
-            feats = feats / feats.norm(p=2, dim=-1, keepdim=True)
-        embedding = feats.squeeze(0).cpu().tolist()
+        embedding = self.models[0]["embedder"].embed_text(caption)
 
         payload = {
             "model": self.models[0]["label"],
@@ -304,11 +294,70 @@ class ClipRunner:
 
         url = f"{self.api_base}/api/internal/photos/{photo_id}/ml_result"
         headers = {"x-internal-token": self.internal_token}
-        resp = requests.post(url, json=payload, headers=headers, timeout=30)
-        if resp.status_code >= 300:
-            raise RuntimeError(f"Caption callback failed: {resp.status_code} {resp.text}")
+        post_json(url, payload, headers)
 
         logging.info("Photo %s: caption='%s' embedding updated", photo_id, caption)
+
+    def _run_ocr(self, photo_id: int, img_path: Path) -> None:
+        if not self.ocr_enabled or self.ocr_reader is None:
+            logging.info("Photo %s: OCR disabled, skip", photo_id)
+            return
+
+        img = cv2.imread(str(img_path))
+        if img is None:
+            raise RuntimeError(f"Failed to read image for OCR: {img_path}")
+
+        results = self.ocr_reader.readtext(img)
+        items = []
+        texts = []
+        for bbox, text, conf in results:
+            if conf < self.ocr_min_conf:
+                continue
+            cleaned = text.strip()
+            if not cleaned:
+                continue
+            texts.append(cleaned)
+            items.append(
+                {
+                    "text": cleaned,
+                    "conf": float(conf),
+                    "bbox": np.array(bbox).tolist(),
+                }
+            )
+
+        if not texts:
+            logging.info("Photo %s: no OCR text detected", photo_id)
+            payload = {
+                "ml_result": {"ocr_text": ""},
+                "processing_status": "done",
+            }
+            url = f"{self.api_base}/api/internal/photos/{photo_id}/ml_result"
+            headers = {"x-internal-token": self.internal_token}
+            post_json(url, payload, headers)
+            return
+
+        ocr_text = " ".join(texts)
+        if self.ocr_max_chars > 0:
+            ocr_text = ocr_text[: self.ocr_max_chars]
+
+        payload = {
+            "ml_result": {
+                "ocr_text": ocr_text,
+                "ocr": {
+                    "text": ocr_text,
+                    "items": items,
+                    "lang": self.ocr_langs,
+                    "source": "easyocr",
+                },
+            },
+            "processing_status": "done",
+        }
+
+        url = f"{self.api_base}/api/internal/photos/{photo_id}/ml_result"
+        headers = {"x-internal-token": self.internal_token}
+        post_json(url, payload, headers)
+
+        logging.info("Photo %s: OCR text updated", photo_id)
 
     def _resolve_path(self, path: str) -> Path:
         candidate = Path(path)
@@ -334,23 +383,18 @@ class ClipRunner:
                     label, name = item.split("=", 1)
                     entries.append((label.strip(), name.strip()))
         if not entries:
-            default_label = os.getenv("PROCESSING_DEFAULT_MODEL", "clip-ViT-L-14")
-            default_name = os.getenv("CLIP_MODEL_NAME", "openai/clip-vit-large-patch14")
+            default_label = os.getenv(
+                "PROCESSING_DEFAULT_MODEL", "chinese-clip-vit-large-patch14"
+            )
+            default_name = os.getenv(
+                "CLIP_MODEL_NAME", "OFA-Sys/chinese-clip-vit-large-patch14"
+            )
             entries.append((default_label, default_name))
 
         models = []
         for label, name in entries:
-            processor = CLIPProcessor.from_pretrained(name)
-            model = CLIPModel.from_pretrained(name).to(self.device)
-            model.eval()
-            models.append({"label": label, "name": name, "processor": processor, "model": model})
+            embedder = ClipEmbedder(
+                model_name=name, expected_dim=self.embedding_dim, device=self.device
+            )
+            models.append({"label": label, "name": name, "embedder": embedder})
         return models
-
-
-def main() -> None:
-    runner = ClipRunner()
-    runner.run_forever()
-
-
-if __name__ == "__main__":
-    main()

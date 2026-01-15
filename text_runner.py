@@ -2,7 +2,7 @@
 """
 文本嵌入 runner（异步队列版）：
 - 队列消费 text_tasks（可用 TEXT_EMBED_QUEUE_NAME 配置）
-- 任务格式：{"type": "text_embed", "request_id": 123, "query": "some text", "model": "clip-ViT-L-14"}
+- 任务格式：{"type": "text_embed", "request_id": 123, "query": "some text", "model": "chinese-clip-vit-large-patch14"}
 - 生成 CLIP 文本 embedding 后回调内部接口 /api/internal/text_queries/{id}
 
 环境变量：
@@ -11,7 +11,7 @@
 - TEXT_EMBED_DLQ_NAME (默认 text_tasks_dlq)
 - API_BASE_URL (默认 http://127.0.0.1:5800)
 - PROCESSING_INTERNAL_TOKEN (后端内部 token)
-- CLIP_MODEL_NAME (默认 openai/clip-vit-large-patch14)
+- CLIP_MODEL_NAME (默认 OFA-Sys/chinese-clip-vit-large-patch14)
 - PROCESSING_EMBEDDING_DIM (默认 768)
 """
 
@@ -22,16 +22,8 @@ import time
 from dataclasses import dataclass
 
 import redis
-import requests
-import torch
-from transformers import CLIPModel, CLIPProcessor
 
-try:
-    from dotenv import load_dotenv
-
-    load_dotenv()
-except ModuleNotFoundError:
-    pass
+from core import ClipEmbedder, get_device, post_json
 
 logging.basicConfig(level=logging.INFO, format="[%(asctime)s] %(levelname)s %(message)s")
 
@@ -48,7 +40,7 @@ class TextTask:
         return cls(
             request_id=int(data["request_id"]),
             query=data["query"],
-            model=data.get("model") or "clip-ViT-L-14",
+            model=data.get("model") or "chinese-clip-vit-large-patch14",
         )
 
 
@@ -59,15 +51,19 @@ class TextRunner:
         self.dlq = os.getenv("TEXT_EMBED_DLQ_NAME", f"{self.queue}_dlq")
         self.api_base = os.getenv("API_BASE_URL", "http://127.0.0.1:5800")
         self.internal_token = os.getenv("PROCESSING_INTERNAL_TOKEN", "change-me")
-        self.model_name = os.getenv("CLIP_MODEL_NAME", "openai/clip-vit-large-patch14")
+        self.model_name = os.getenv(
+            "CLIP_MODEL_NAME", "OFA-Sys/chinese-clip-vit-large-patch14"
+        )
         self.embedding_dim = int(os.getenv("PROCESSING_EMBEDDING_DIM", "768"))
 
-        self.device = "cuda" if torch.cuda.is_available() else "cpu"
+        self.device = get_device()
         logging.info("Using device: %s", self.device)
 
-        self.processor = CLIPProcessor.from_pretrained(self.model_name)
-        self.model = CLIPModel.from_pretrained(self.model_name).to(self.device)
-        self.model.eval()
+        self.embedder = ClipEmbedder(
+            model_name=self.model_name,
+            expected_dim=self.embedding_dim,
+            device=self.device,
+        )
 
         self.redis = redis.from_url(self.redis_url)
 
@@ -102,32 +98,10 @@ class TextRunner:
             logging.exception("Failed to push task to DLQ")
 
     def _process(self, task: TextTask) -> None:
-        inputs = self.processor(text=[task.query], return_tensors="pt", padding=True)
-        inputs = {k: v.to(self.device) for k, v in inputs.items()}
-        with torch.no_grad():
-            feats = self.model.get_text_features(**inputs)
-            feats = feats / feats.norm(p=2, dim=-1, keepdim=True)
-        embedding = feats.squeeze(0).cpu().tolist()
-        if len(embedding) != self.embedding_dim:
-            logging.warning(
-                "Embedding dim mismatch: expected %s, got %s",
-                self.embedding_dim,
-                len(embedding),
-            )
+        embedding = self.embedder.embed_text(task.query)
 
         url = f"{self.api_base}/api/internal/text_queries/{task.request_id}"
         headers = {"x-internal-token": self.internal_token}
         payload = {"embedding": embedding, "model": task.model}
-        resp = requests.post(url, json=payload, headers=headers, timeout=30)
-        if resp.status_code >= 300:
-            raise RuntimeError(f"Callback failed: {resp.status_code} {resp.text}")
+        post_json(url, payload, headers)
         logging.info("Text query %s processed", task.request_id)
-
-
-def main() -> None:
-    runner = TextRunner()
-    runner.run_forever()
-
-
-if __name__ == "__main__":
-    main()

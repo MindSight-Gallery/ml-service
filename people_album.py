@@ -23,16 +23,9 @@ from typing import Dict, List, Optional
 import numpy as np
 import requests
 
-try:
-    from dotenv import load_dotenv
+from core import FaceEmbedder, resolve_base_dir
 
-    load_dotenv()
-except ModuleNotFoundError:
-    pass
-
-# insightface 会在首次运行时下载模型，需联网
-from insightface.app import FaceAnalysis  # noqa: E402
-import cv2  # noqa: E402
+import cv2
 
 
 logging.basicConfig(level=logging.INFO, format="[%(asctime)s] %(levelname)s %(message)s")
@@ -52,26 +45,13 @@ class PeopleAlbum:
         if not self.token:
             raise SystemExit("环境变量 ACCESS_TOKEN 为空，请先登录并填入 JWT")
 
-        self.base_dir = Path(
-            os.getenv("PROJECT_ROOT")
-            or os.getenv("UPLOAD_BASE_DIR")
-            or Path(__file__).resolve().parents[1]
-        )
+        self.base_dir = resolve_base_dir()
         self.threshold = float(os.getenv("FACE_DISTANCE_THRESHOLD", "0.42"))
         self.min_faces = int(os.getenv("MIN_FACES_PER_PERSON", "2"))
         self.max_photos = int(os.getenv("MAX_PHOTOS", "0"))
+        self.face_model_name = os.getenv("FACE_MODEL_NAME", "buffalo_l")
 
-        self.face_app = FaceAnalysis(name="buffalo_l", providers=["CUDAExecutionProvider", "CPUExecutionProvider"])
-        # ctx_id=-1 表示 CPU；自动选择 GPU 若可用
-        self.face_app.prepare(ctx_id=0 if self._gpu_available() else -1, det_size=(640, 640))
-
-    def _gpu_available(self) -> bool:
-        try:
-            import torch  # noqa: WPS433
-
-            return torch.cuda.is_available()
-        except Exception:
-            return False
+        self.face_embedder = FaceEmbedder(self.face_model_name)
 
     # ---------------------- API helpers ----------------------
     def _auth_headers(self) -> Dict[str, str]:
@@ -141,15 +121,15 @@ class PeopleAlbum:
                 logging.warning("读取图片失败，跳过 photo_id=%s, path=%s", p.id, p.path)
                 continue
 
-            faces = self.face_app.get(img)
+            faces = self.face_embedder.extract_faces(img)
             if not faces:
                 continue
 
             for face in faces:
-                emb = face.embedding
-                if emb is None or emb.shape[0] == 0:
+                emb = face["embedding"]
+                if not emb:
                     continue
-                vec = self._normalize(emb)
+                vec = self._normalize(np.array(emb, dtype=np.float32))
                 results.append({"photo_id": p.id, "vec": vec})
         return results
 
@@ -192,11 +172,3 @@ class PeopleAlbum:
 
         return joined  # 返回推断路径，便于日志提示
 
-
-def main() -> None:
-    app = PeopleAlbum()
-    app.run()
-
-
-if __name__ == "__main__":
-    main()
